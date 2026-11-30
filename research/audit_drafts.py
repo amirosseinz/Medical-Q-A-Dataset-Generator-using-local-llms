@@ -20,6 +20,11 @@ def digest(text: str) -> str:
     return sha256(text.encode("utf-8")).hexdigest()
 
 
+def draft_digest(question: str, answer: str) -> str:
+    revision = json.dumps([question, answer], ensure_ascii=False, separators=(",", ":"))
+    return digest(revision)
+
+
 def valid_manifest(manifest: object) -> bool:
     if not isinstance(manifest, dict) or type(manifest.get("version")) is not int:
         return False
@@ -87,7 +92,32 @@ def check_context(connection: sqlite3.Connection, project_id: str, metadata: str
     return result
 
 
-def index_reviews(reviews: list[dict]) -> dict[str, dict]:
+def validate_packet_text(review: dict, project_id: str, number: int) -> None:
+    """Verify the text a reviewer saw against the packet's revision hashes."""
+    if review.get("project_id") != project_id:
+        raise ValueError(f"Review {number} packet belongs to a different or unspecified project.")
+    question, answer, rendered = (review.get(key) for key in ("question", "answer", "rendered_context"))
+    if not all(isinstance(value, str) for value in (question, answer, rendered)):
+        raise ValueError(f"Review {number} packet requires question, answer and rendered context text.")
+    if draft_digest(question, answer) != review["draft_sha256"]:
+        raise ValueError(f"Review {number} packet draft text does not match its hash.")
+    if digest(rendered) != review["context_sha256"]:
+        raise ValueError(f"Review {number} packet rendered context does not match its hash.")
+    passages = review.get("passages")
+    if not isinstance(passages, list) or not passages:
+        raise ValueError(f"Review {number} packet requires ordered passages.")
+    chunks = []
+    for passage in passages:
+        if not isinstance(passage, dict) or not all(
+            isinstance(passage.get(key), str) for key in ("source_filename", "content")
+        ):
+            raise ValueError(f"Review {number} packet requires passage filenames and text.")
+        chunks.append(SimpleNamespace(source_filename=passage["source_filename"], content=passage["content"]))
+    if format_evidence_for_prompt(chunks) != rendered:
+        raise ValueError(f"Review {number} packet passages do not match the rendered context.")
+
+
+def index_reviews(reviews: list[dict], project_id: str) -> dict[str, dict]:
     indexed = {}
     for number, review in enumerate(reviews, start=1):
         if not isinstance(review, dict):
@@ -103,6 +133,8 @@ def index_reviews(reviews: list[dict]) -> dict[str, dict]:
             value = review.get(key)
             if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
                 raise ValueError(f"Review {number} requires a valid {key}.")
+        if "rendered_context" in review or "passages" in review:
+            validate_packet_text(review, project_id, number)
         indexed[pair_id] = review
     return indexed
 
@@ -121,7 +153,7 @@ def review_status(row: dict, review: dict | None) -> str:
 
 def audit(database: Path, project_id: str, reviews: list[dict] | None = None,
           *, include_review_text: bool = False) -> dict:
-    indexed_reviews = index_reviews(reviews) if reviews is not None else None
+    indexed_reviews = index_reviews(reviews, project_id) if reviews is not None else None
     # mode=ro also prevents a typo from silently creating an empty database.
     connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
     try:
@@ -138,12 +170,12 @@ def audit(database: Path, project_id: str, reviews: list[dict] | None = None,
                                    include_review_text=include_review_text)
             review_text = result.pop("review_text", None)
             # Bind the report to the text revision without reproducing the text.
-            revision = json.dumps([question, answer], ensure_ascii=False, separators=(",", ":"))
-            rows.append({"qa_pair_id": pair_id, "draft_sha256": digest(revision), **result})
+            revision = draft_digest(question, answer)
+            rows.append({"qa_pair_id": pair_id, "draft_sha256": revision, **result})
             if review_text is not None:
                 packet.append({
                     "project_id": project_id, "qa_pair_id": pair_id,
-                    "draft_sha256": digest(revision), "context_sha256": result["context_sha256"],
+                    "draft_sha256": revision, "context_sha256": result["context_sha256"],
                     "question": question, "answer": answer, **review_text, "label": None,
                 })
         report = {

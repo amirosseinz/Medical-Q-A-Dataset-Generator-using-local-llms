@@ -256,6 +256,24 @@ class DraftAuditTests(unittest.TestCase):
         self.assertEqual([json.loads(line)["qa_pair_id"] for line in path.read_text().splitlines()],
                          ["draft"])
 
+    def test_review_rejects_edited_packet_text_with_original_hashes(self):
+        path = self.path.with_name("review.jsonl")
+        self.assertEqual(self.packet_cli(path).returncode, 0)
+        row = {**json.loads(path.read_text(encoding="utf-8")), "label": "supported"}
+        edited_passages = deepcopy(row["passages"])
+        edited_passages[0]["content"] = "Replacement evidence"
+        cases = (
+            ({"answer": "Replacement answer"}, "draft text"),
+            ({"rendered_context": "Replacement context"}, "rendered context"),
+            ({"passages": edited_passages}, "passages do not match"),
+            ({"passages": row["passages"][::-1]}, "passages do not match"),
+            ({"project_id": "other"}, "different or unspecified project"),
+            ({"passages": None}, "requires ordered passages"),
+        )
+        for changes, error in cases:
+            with self.subTest(fields=list(changes)), self.assertRaisesRegex(ValueError, error):
+                audit(self.path, "project", [{**row, **changes}])
+
     def test_review_packet_refuses_overwrite_and_symlink(self):
         path = self.path.with_name("existing.jsonl")
         path.write_text("Existing work", encoding="utf-8")
