@@ -207,11 +207,11 @@ class DraftAuditTests(unittest.TestCase):
         self.assertEqual(invoke([{**review, "label": "unknown"}]).returncode, 2)
         self.assertEqual(invoke([review, review]).returncode, 2)
 
-    def packet_cli(self, path):
+    def packet_cli(self, path, *options):
         root = Path(__file__).resolve().parents[2]
         return subprocess.run(
             [sys.executable, "-m", "research.audit_drafts", "--database", str(self.path),
-             "--project-id", "project", "--review-packet", str(path)], cwd=root,
+             "--project-id", "project", "--review-packet", str(path), *options], cwd=root,
             env={**os.environ, "PYTHONPATH": str(root / "backend")}, capture_output=True, text=True,
         )
 
@@ -273,6 +273,43 @@ class DraftAuditTests(unittest.TestCase):
         for changes, error in cases:
             with self.subTest(fields=list(changes)), self.assertRaisesRegex(ValueError, error):
                 audit(self.path, "project", [{**row, **changes}])
+
+    def test_review_packet_sampling_preserves_full_project_denominator(self):
+        for n in range(4):
+            self.add_draft(f"draft-{n}", {"retrieved_context": self.manifest})
+        self.add_draft("legacy", {})
+        self.connection.commit()
+
+        def sample(filename, size, seed):
+            path = self.path.with_name(filename)
+            process = self.packet_cli(path, "--review-sample-size", size, "--review-sample-seed", seed)
+            self.assertEqual(process.returncode, 1, process.stderr)
+            return json.loads(process.stdout), path.read_bytes()
+
+        report, packet = sample("sample.jsonl", "2", "42")
+        self.assertEqual(report["total_drafts"], 6)
+        self.assertEqual(report["review_packet"], {
+            "written_drafts": 2,
+            "excluded_drafts": 1,
+            "sampling": {"method": "sha256-rank-v1", "seed": 42, "requested_drafts": 2, "eligible_drafts": 5},
+        })
+        self.assertEqual((report, packet), sample("repeat.jsonl", "2", "42"))
+        full_report, full_packet = sample("all-eligible.jsonl", "10", "42")
+        self.assertEqual(full_report["review_packet"]["written_drafts"], 5)
+        self.assertEqual(packet.splitlines(), full_packet.splitlines()[:2])
+        self.assertEqual(len({json.loads(line)["qa_pair_id"] for line in packet.splitlines()}), 2)
+        self.assertNotIn(b'"legacy"', full_packet)
+        labelled = [{**json.loads(line), "label": "supported"} for line in packet.splitlines()]
+        imported = audit(self.path, "project", labelled)["evidence_reviews"]
+        self.assertEqual(imported["coverage"], 2 / 6)
+
+    def test_review_packet_rejects_invalid_sampling_arguments(self):
+        path = self.path.with_name("invalid.jsonl")
+        for options in (("--review-sample-size", "0"), ("--review-sample-seed", "2")):
+            with self.subTest(options=options):
+                process = self.packet_cli(path, *options)
+                self.assertEqual(process.returncode, 2)
+                self.assertFalse(path.exists())
 
     def test_review_packet_refuses_overwrite_and_symlink(self):
         path = self.path.with_name("existing.jsonl")

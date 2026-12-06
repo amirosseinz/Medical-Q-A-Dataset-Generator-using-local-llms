@@ -214,7 +214,15 @@ def main() -> int:
     parser.add_argument("--reviews", type=Path, help="Optional JSONL of adjudicated evidence-review labels")
     parser.add_argument("--review-packet", type=Path,
                         help="Create a new local JSONL containing draft and verified evidence text for review")
+    parser.add_argument("--review-sample-size", type=int,
+                        help="Export at most this many verified drafts to the review packet")
+    parser.add_argument("--review-sample-seed", type=int,
+                        help="Seed for reproducible review sampling (default: 42)")
     args = parser.parse_args()
+    if args.review_sample_size is not None and (args.review_packet is None or args.review_sample_size < 1):
+        parser.error("--review-sample-size needs a positive size and --review-packet.")
+    if args.review_sample_seed is not None and args.review_sample_size is None:
+        parser.error("--review-sample-seed needs --review-sample-size.")
     try:
         reviews = None
         if args.reviews is not None:
@@ -224,15 +232,26 @@ def main() -> int:
                        include_review_text=args.review_packet is not None)
         if args.review_packet is not None:
             packet = result.pop("review_packet")
+            packet_summary = {"excluded_drafts": result["total_drafts"] - len(packet)}
+            if args.review_sample_size is not None:
+                seed = 42 if args.review_sample_seed is None else args.review_sample_seed
+                ranked = sorted(packet, key=lambda row: digest(json.dumps(
+                    [seed, args.project_id, row["qa_pair_id"]], separators=(",", ":"),
+                )))
+                packet_summary["sampling"] = {
+                    "method": "sha256-rank-v1",
+                    "seed": seed,
+                    "requested_drafts": args.review_sample_size,
+                    "eligible_drafts": len(packet),
+                }
+                packet = ranked[:args.review_sample_size]
             # Exclusive creation refuses existing paths (including symlinks). The
             # file contains source text, so restrict access at creation on POSIX.
             descriptor = os.open(args.review_packet, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as output:
                 for row in packet:
                     output.write(json.dumps(row, ensure_ascii=False) + "\n")
-            result["review_packet"] = {
-                "written_drafts": len(packet), "excluded_drafts": result["total_drafts"] - len(packet),
-            }
+            result["review_packet"] = {**packet_summary, "written_drafts": len(packet)}
     except (sqlite3.Error, ValueError, OSError) as error:
         parser.exit(2, f"Audit failed: {error}\n")
     print(json.dumps(result, indent=2, sort_keys=True))
