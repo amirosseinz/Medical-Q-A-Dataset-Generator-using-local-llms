@@ -241,6 +241,34 @@ class DraftAuditTests(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
+    def test_cli_reimports_review_packet_with_unicode_line_separators(self):
+        question = "Fictional\u2028question\u2029with\u0085separators?"
+        self.connection.execute("UPDATE qa_pairs SET question = ?", (question,))
+        self.connection.commit()
+        path = self.path.with_name("unicode.jsonl")
+        exported = self.packet_cli(path)
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        row = json.loads(path.read_bytes())
+        self.assertEqual(row["question"], question)
+        row["label"] = "supported"
+        path.write_bytes(("\r\n" + json.dumps(row, ensure_ascii=False) + "\r\n").encode("utf-8"))
+
+        root = Path(__file__).resolve().parents[2]
+        command = [sys.executable, "-m", "research.audit_drafts", "--database", str(self.path),
+                   "--project-id", "project", "--reviews", str(path)]
+        env = {**os.environ, "PYTHONPATH": str(root / "backend")}
+        imported = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertEqual(json.loads(imported.stdout)["evidence_reviews"]["current_reviews"], 1)
+
+        with path.open("ab") as file:
+            file.write(b'{"label": "fictional confidential text"\r\n')
+        broken = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+        self.assertEqual(broken.returncode, 2)
+        self.assertIn("Invalid review JSON on line 3", broken.stderr)
+        self.assertNotIn("fictional confidential text", broken.stderr)
+        self.assertEqual(broken.stdout, "")
+
     def test_review_packet_excludes_unverified_context_without_losing_denominator(self):
         self.add_draft("legacy", {})
         changed = deepcopy(self.manifest)

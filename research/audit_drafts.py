@@ -207,6 +207,20 @@ def audit(database: Path, project_id: str, reviews: list[dict] | None = None,
         connection.close()
 
 
+def read_reviews(path: Path) -> list[dict]:
+    reviews = []
+    # JSONL records end at LF. Unicode separators may appear inside strings.
+    with path.open(encoding="utf-8", newline="\n") as file:
+        for number, line in enumerate(file, start=1):
+            if not line.strip():
+                continue
+            try:
+                reviews.append(json.loads(line))
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid review JSON on line {number}: {error.msg}") from None
+    return reviews
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", required=True, type=Path)
@@ -224,10 +238,7 @@ def main() -> int:
     if args.review_sample_seed is not None and args.review_sample_size is None:
         parser.error("--review-sample-seed needs --review-sample-size.")
     try:
-        reviews = None
-        if args.reviews is not None:
-            reviews = [json.loads(line) for line in args.reviews.read_text(encoding="utf-8").splitlines()
-                       if line.strip()]
+        reviews = read_reviews(args.reviews) if args.reviews is not None else None
         result = audit(args.database, args.project_id, reviews,
                        include_review_text=args.review_packet is not None)
         if args.review_packet is not None:
