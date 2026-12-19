@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from app.services.prompt_builder import format_evidence_for_prompt
 
 REVIEW_LABELS = {"supported", "contradicted", "insufficient", "conflicting"}
+PACKET_PASSAGE_FIELDS = ("chunk_id", "source_id", "source_filename", "content")
 
 
 def digest(text: str) -> str:
@@ -112,6 +113,8 @@ def validate_packet_text(review: dict, project_id: str, number: int) -> None:
             isinstance(passage.get(key), str) for key in ("source_filename", "content")
         ):
             raise ValueError(f"Review {number} packet requires passage filenames and text.")
+        if any(not isinstance(passage.get(key), str) or not passage[key] for key in ("source_id", "chunk_id")):
+            raise ValueError(f"Review {number} packet requires passage source and chunk IDs.")
         chunks.append(SimpleNamespace(source_filename=passage["source_filename"], content=passage["content"]))
     if format_evidence_for_prompt(chunks) != rendered:
         raise ValueError(f"Review {number} packet passages do not match the rendered context.")
@@ -139,7 +142,7 @@ def index_reviews(reviews: list[dict], project_id: str) -> dict[str, dict]:
     return indexed
 
 
-def review_status(row: dict, review: dict | None) -> str:
+def review_status(row: dict, review: dict | None, current_passages: list[dict] | None = None) -> str:
     if review is None:
         return "unreviewed"
     if review["draft_sha256"] != row["draft_sha256"]:
@@ -148,6 +151,12 @@ def review_status(row: dict, review: dict | None) -> str:
         return "context_unverified"
     if review["context_sha256"] != row["context_sha256"]:
         return "stale_review"
+    if "passages" in review:
+        reviewed_passages = [
+            {key: passage[key] for key in PACKET_PASSAGE_FIELDS} for passage in review["passages"]
+        ]
+        if reviewed_passages != current_passages:
+            return "stale_review"
     return review["label"]
 
 
@@ -166,13 +175,19 @@ def audit(database: Path, project_id: str, reviews: list[dict] | None = None,
         )
         rows, packet = [], []
         for pair_id, question, answer, metadata in records:
+            review = indexed_reviews.get(pair_id) if indexed_reviews is not None else None
+            packet_review = review is not None and "passages" in review
             result = check_context(connection, project_id, metadata,
-                                   include_review_text=include_review_text)
+                                   include_review_text=include_review_text or packet_review)
             review_text = result.pop("review_text", None)
             # Bind the report to the text revision without reproducing the text.
             revision = draft_digest(question, answer)
-            rows.append({"qa_pair_id": pair_id, "draft_sha256": revision, **result})
-            if review_text is not None:
+            row = {"qa_pair_id": pair_id, "draft_sha256": revision, **result}
+            if indexed_reviews is not None:
+                current_passages = review_text["passages"] if review_text is not None else None
+                row["review_status"] = review_status(row, review, current_passages)
+            rows.append(row)
+            if include_review_text and review_text is not None:
                 packet.append({
                     "project_id": project_id, "qa_pair_id": pair_id,
                     "draft_sha256": revision, "context_sha256": result["context_sha256"],
@@ -192,8 +207,6 @@ def audit(database: Path, project_id: str, reviews: list[dict] | None = None,
             unknown = set(indexed_reviews) - {row["qa_pair_id"] for row in rows}
             if unknown:
                 raise ValueError(f"{len(unknown)} review IDs do not belong to the audited project.")
-            for row in rows:
-                row["review_status"] = review_status(row, indexed_reviews.get(row["qa_pair_id"]))
             counts = Counter(row["review_status"] for row in rows)
             current = sum(counts[label] for label in REVIEW_LABELS)
             report["evidence_reviews"] = {

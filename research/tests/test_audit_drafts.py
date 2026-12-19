@@ -302,6 +302,45 @@ class DraftAuditTests(unittest.TestCase):
             with self.subTest(fields=list(changes)), self.assertRaisesRegex(ValueError, error):
                 audit(self.path, "project", [{**row, **changes}])
 
+    def test_review_packet_becomes_stale_when_passage_identity_changes(self):
+        path = self.path.with_name("review.jsonl")
+        self.assertEqual(self.packet_cli(path).returncode, 0)
+        row = {**json.loads(path.read_text(encoding="utf-8")), "label": "supported"}
+        original_passage = self.chunks[-1]
+        self.connection.execute("INSERT INTO sources VALUES (?, ?, ?)",
+                                ("new-source", "project", original_passage.source_filename))
+        self.connection.execute("INSERT INTO chunks VALUES (?, ?, ?, ?)",
+                                ("new-chunk", "project", "new-source", original_passage.content))
+        manifest = deepcopy(self.manifest)
+        manifest["passages"][0].update(chunk_id="new-chunk", source_id="new-source")
+        self.connection.execute("UPDATE qa_pairs SET metadata = ?",
+                                (json.dumps({"retrieved_context": manifest}),))
+        self.connection.commit()
+
+        report = audit(self.path, "project", [row])
+        self.assertEqual(report["counts"], {"context_matches": 1})
+        self.assertEqual(report["rows"][0]["context_sha256"], row["context_sha256"])
+        self.assertEqual(report["evidence_reviews"]["counts"], {"stale_review": 1})
+        self.assertEqual(report["evidence_reviews"]["current_reviews"], 0)
+        self.assertNotIn("Fictional answer.", json.dumps(report))
+
+        minimal = {key: row[key] for key in ("qa_pair_id", "draft_sha256", "context_sha256", "label")}
+        self.assertEqual(audit(self.path, "project", [minimal])["evidence_reviews"]["current_reviews"], 1)
+
+    def test_review_packet_validates_source_and_chunk_ids(self):
+        path = self.path.with_name("review.jsonl")
+        self.assertEqual(self.packet_cli(path).returncode, 0)
+        row = {**json.loads(path.read_text(encoding="utf-8")), "label": "supported"}
+        for key in ("source_id", "chunk_id"):
+            with self.subTest(key=key):
+                edited = deepcopy(row)
+                edited["passages"][0][key] = "another-id"
+                report = audit(self.path, "project", [edited])
+                self.assertEqual(report["rows"][0]["review_status"], "stale_review")
+                del edited["passages"][0][key]
+                with self.assertRaisesRegex(ValueError, "requires passage source and chunk IDs"):
+                    audit(self.path, "project", [edited])
+
     def test_review_packet_sampling_preserves_full_project_denominator(self):
         for n in range(4):
             self.add_draft(f"draft-{n}", {"retrieved_context": self.manifest})
