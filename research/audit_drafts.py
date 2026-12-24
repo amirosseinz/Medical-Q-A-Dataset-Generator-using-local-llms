@@ -220,6 +220,17 @@ def audit(database: Path, project_id: str, reviews: list[dict] | None = None,
         connection.close()
 
 
+class DuplicateReviewKey(ValueError):
+    """A JSON object in a review record repeats a field."""
+
+
+def unique_review_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise DuplicateReviewKey
+    return result
+
+
 def read_reviews(path: Path) -> list[dict]:
     reviews = []
     # JSONL records end at LF. Unicode separators may appear inside strings.
@@ -228,9 +239,11 @@ def read_reviews(path: Path) -> list[dict]:
             if not line.strip():
                 continue
             try:
-                reviews.append(json.loads(line))
+                reviews.append(json.loads(line, object_pairs_hook=unique_review_object))
             except json.JSONDecodeError as error:
                 raise ValueError(f"Invalid review JSON on line {number}: {error.msg}") from None
+            except DuplicateReviewKey:
+                raise ValueError(f"Invalid review JSON on line {number}: duplicate object key") from None
     return reviews
 
 

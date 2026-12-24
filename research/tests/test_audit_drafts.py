@@ -207,6 +207,25 @@ class DraftAuditTests(unittest.TestCase):
         self.assertEqual(invoke([{**review, "label": "unknown"}]).returncode, 2)
         self.assertEqual(invoke([review, review]).returncode, 2)
 
+    def test_review_cli_rejects_duplicate_keys_without_echoing_review_content(self):
+        root = Path(__file__).resolve().parents[2]
+        path = self.path.with_name("reviews.jsonl")
+        review = json.dumps(self.review())
+        command = [sys.executable, "-m", "research.audit_drafts", "--database", str(self.path),
+                   "--project-id", "project", "--reviews", str(path)]
+        for ambiguous in (
+            '{"label":"contradicted",' + review[1:],
+            review[:-1] + ', "notes": {"fictional private key": "first", "fictional private key": "second"}}',
+        ):
+            with self.subTest(record=ambiguous):
+                path.write_bytes(("\r\n" + ambiguous + "\r\n").encode("utf-8"))
+                process = subprocess.run(command, cwd=root, env={**os.environ, "PYTHONPATH": str(root / "backend")},
+                                         capture_output=True, text=True)
+                self.assertEqual(process.returncode, 2)
+                self.assertIn("Invalid review JSON on line 2: duplicate object key", process.stderr)
+                self.assertNotIn("fictional private key", process.stderr)
+                self.assertEqual(process.stdout, "")
+
     def packet_cli(self, path, *options):
         root = Path(__file__).resolve().parents[2]
         return subprocess.run(
