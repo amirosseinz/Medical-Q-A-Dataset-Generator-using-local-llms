@@ -9,8 +9,10 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from app.services.prompt_builder import _retrieved_context, format_evidence_for_prompt
+from research import audit_drafts
 from research.audit_drafts import audit
 
 
@@ -388,6 +390,19 @@ class DraftAuditTests(unittest.TestCase):
         labelled = [{**json.loads(line), "label": "supported"} for line in packet.splitlines()]
         imported = audit(self.path, "project", labelled)["evidence_reviews"]
         self.assertEqual(imported["coverage"], 2 / 6)
+
+    def test_sample_only_materializes_selected_review_text(self):
+        for n in range(8):
+            self.add_draft(f"draft-{n}", {"retrieved_context": self.manifest})
+        self.add_draft("legacy", {})
+        self.connection.commit()
+
+        with patch.object(audit_drafts, "check_context", wraps=audit_drafts.check_context) as check:
+            report = audit(self.path, "project", include_review_text=True, review_sample_size=2)
+        self.assertEqual(report["counts"], {"context_matches": 9, "missing_manifest": 1})
+        self.assertEqual(len(report["review_packet"]), 2)
+        self.assertEqual(check.call_count, 12)
+        self.assertEqual(sum(call.kwargs["include_review_text"] for call in check.call_args_list), 2)
 
     def test_review_packet_rejects_invalid_sampling_arguments(self):
         path = self.path.with_name("invalid.jsonl")

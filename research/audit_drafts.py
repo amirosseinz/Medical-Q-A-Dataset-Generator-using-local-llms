@@ -8,6 +8,7 @@ import re
 import sqlite3
 from collections import Counter
 from hashlib import sha256
+from heapq import nsmallest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -79,7 +80,8 @@ def check_context(connection: sqlite3.Connection, project_id: str, metadata: str
                                       chunk_id=passage["chunk_id"], source_id=passage["source_id"]))
     if missing:
         return {"status": "missing_source", "missing_chunk_ids": missing, "changed_chunk_ids": changed}
-    actual_digest = digest(format_evidence_for_prompt(chunks))
+    rendered = format_evidence_for_prompt(chunks)
+    actual_digest = digest(rendered)
     if changed or actual_digest != manifest["context_sha256"]:
         return {"status": "context_mismatch", "changed_chunk_ids": changed,
                 "assembled_context_matches": actual_digest == manifest["context_sha256"]}
@@ -87,7 +89,7 @@ def check_context(connection: sqlite3.Connection, project_id: str, metadata: str
               "context_sha256": actual_digest}
     if include_review_text:
         result["review_text"] = {
-            "rendered_context": format_evidence_for_prompt(chunks),
+            "rendered_context": rendered,
             "passages": [vars(chunk) for chunk in chunks],
         }
     return result
@@ -160,8 +162,34 @@ def review_status(row: dict, review: dict | None, current_passages: list[dict] |
     return review["label"]
 
 
+def packet_entry(project_id, row, question, answer, review_text):
+    return {
+        "project_id": project_id, "qa_pair_id": row["qa_pair_id"],
+        "draft_sha256": row["draft_sha256"], "context_sha256": row["context_sha256"],
+        "question": question, "answer": answer, **review_text, "label": None,
+    }
+
+
+def sample_review_packet(connection, project_id, rows, size, seed):
+    def rank(row):
+        return digest(json.dumps([seed, project_id, row["qa_pair_id"]], separators=(",", ":")))
+
+    eligible = (row for row in rows if row["status"] == "context_matches")
+    for row in nsmallest(size, eligible, key=rank):
+        question, answer, metadata = connection.execute(
+            'SELECT question, answer, metadata FROM qa_pairs WHERE project_id = ? AND id = ?',
+            (project_id, row["qa_pair_id"]),
+        ).fetchone()
+        context = check_context(connection, project_id, metadata, include_review_text=True)
+        yield packet_entry(project_id, row, question, answer, context["review_text"])
+
+
 def audit(database: Path, project_id: str, reviews: list[dict] | None = None,
-          *, include_review_text: bool = False) -> dict:
+          *, include_review_text: bool = False, review_sample_size: int | None = None,
+          review_sample_seed: int = 42) -> dict:
+    if review_sample_size is not None and (not include_review_text or review_sample_size < 1):
+        raise ValueError("A review sample requires packet export and a positive size.")
+    full_packet = include_review_text and review_sample_size is None
     indexed_reviews = index_reviews(reviews, project_id) if reviews is not None else None
     # mode=ro also prevents a typo from silently creating an empty database.
     connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
@@ -178,7 +206,7 @@ def audit(database: Path, project_id: str, reviews: list[dict] | None = None,
             review = indexed_reviews.get(pair_id) if indexed_reviews is not None else None
             packet_review = review is not None and "passages" in review
             result = check_context(connection, project_id, metadata,
-                                   include_review_text=include_review_text or packet_review)
+                                   include_review_text=full_packet or packet_review)
             review_text = result.pop("review_text", None)
             # Bind the report to the text revision without reproducing the text.
             revision = draft_digest(question, answer)
@@ -187,12 +215,8 @@ def audit(database: Path, project_id: str, reviews: list[dict] | None = None,
                 current_passages = review_text["passages"] if review_text is not None else None
                 row["review_status"] = review_status(row, review, current_passages)
             rows.append(row)
-            if include_review_text and review_text is not None:
-                packet.append({
-                    "project_id": project_id, "qa_pair_id": pair_id,
-                    "draft_sha256": revision, "context_sha256": result["context_sha256"],
-                    "question": question, "answer": answer, **review_text, "label": None,
-                })
+            if full_packet and review_text is not None:
+                packet.append(packet_entry(project_id, row, question, answer, review_text))
         report = {
             "protocol": "medqa-draft-context-audit-v1",
             "scope": "stored_retrieval_context_integrity",
@@ -201,6 +225,8 @@ def audit(database: Path, project_id: str, reviews: list[dict] | None = None,
             "counts": dict(sorted(Counter(row["status"] for row in rows).items())),
             "rows": rows,
         }
+        if review_sample_size is not None:
+            packet = list(sample_review_packet(connection, project_id, rows, review_sample_size, review_sample_seed))
         if include_review_text:
             report["review_packet"] = packet
         if indexed_reviews is not None:
@@ -265,23 +291,21 @@ def main() -> int:
         parser.error("--review-sample-seed needs --review-sample-size.")
     try:
         reviews = read_reviews(args.reviews) if args.reviews is not None else None
+        seed = 42 if args.review_sample_seed is None else args.review_sample_seed
         result = audit(args.database, args.project_id, reviews,
-                       include_review_text=args.review_packet is not None)
+                       include_review_text=args.review_packet is not None,
+                       review_sample_size=args.review_sample_size, review_sample_seed=seed)
         if args.review_packet is not None:
             packet = result.pop("review_packet")
-            packet_summary = {"excluded_drafts": result["total_drafts"] - len(packet)}
+            eligible = result["counts"].get("context_matches", 0)
+            packet_summary = {"excluded_drafts": result["total_drafts"] - eligible}
             if args.review_sample_size is not None:
-                seed = 42 if args.review_sample_seed is None else args.review_sample_seed
-                ranked = sorted(packet, key=lambda row: digest(json.dumps(
-                    [seed, args.project_id, row["qa_pair_id"]], separators=(",", ":"),
-                )))
                 packet_summary["sampling"] = {
                     "method": "sha256-rank-v1",
                     "seed": seed,
                     "requested_drafts": args.review_sample_size,
-                    "eligible_drafts": len(packet),
+                    "eligible_drafts": eligible,
                 }
-                packet = ranked[:args.review_sample_size]
             # Exclusive creation refuses existing paths (including symlinks). The
             # file contains source text, so restrict access at creation on POSIX.
             descriptor = os.open(args.review_packet, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
